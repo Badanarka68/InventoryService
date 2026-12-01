@@ -5,7 +5,12 @@ builder.Services.AddProblemDetails();
 builder.Services.AddOptions<InventoryOptions>().BindConfiguration("InventoryApi")
     .Validate(o => Uri.TryCreate(o.BaseUrl, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" && string.IsNullOrEmpty(uri.Query) && string.IsNullOrEmpty(uri.Fragment), "Configure InventoryApi:BaseUrl.")
     .Validate(o => !string.IsNullOrWhiteSpace(o.ApiKey) && !string.IsNullOrWhiteSpace(o.ApiKeyHeaderName), "Configure API authentication.")
-    .Validate(o => o.MaxPages is > 0 and <= 10000 && o.MaxAttempts is > 0 and <= 6 && o.RetryDelayMs is >= 0 and <= 5000 && o.AttemptTimeoutSeconds is > 0 and <= 60 && o.DatasetTimeoutSeconds is > 0 and <= 300, "Invalid resilience settings.").ValidateOnStart();
+    .Validate(o => o.MaxPages is > 0 and <= 10000, "MaxPages must be between 1 and 10000.")
+    .Validate(o => o.MaxAttempts is > 0 and <= 6, "MaxAttempts must be between 1 and 6.")
+    .Validate(o => o.RetryDelayMs is >= 0 and <= 5000, "RetryDelayMs must be between 0 and 5000.")
+    .Validate(o => o.AttemptTimeoutSeconds is > 0 and <= 60, "AttemptTimeoutSeconds must be between 1 and 60.")
+    .Validate(o => o.DatasetTimeoutSeconds is > 0 and <= 300, "DatasetTimeoutSeconds must be between 1 and 300.")
+    .ValidateOnStart();
 builder.Services.AddHttpClient<IInventoryApiClient, InventoryApiClient>((sp, client) =>
 {
     var o = sp.GetRequiredService<IOptions<InventoryOptions>>().Value;

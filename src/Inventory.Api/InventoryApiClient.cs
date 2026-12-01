@@ -9,7 +9,7 @@ public interface IInventoryApiClient
 public sealed class InventoryApiClient(HttpClient http, IOptions<InventoryOptions> options, ILogger<InventoryApiClient> logger) : IInventoryApiClient
 {
     private readonly InventoryOptions settings = options.Value;
-    private const int Size = 25;
+    private const int Size = 20;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { RespectRequiredConstructorParameters = true };
 
     public async Task<IReadOnlyList<InventoryRecord>> GetAllAsync(CancellationToken cancellationToken)
@@ -19,24 +19,25 @@ public sealed class InventoryApiClient(HttpClient http, IOptions<InventoryOption
         try
         {
             var records = new List<InventoryRecord>();
-            var ids = new HashSet<int>();
+            var ids = new Dictionary<int, InventoryRecord>();
             InventoryPage? first = null;
             for (int page = 1; ; page++)
             {
                 var result = await ReadPageAsync(page, first, ids, deadline.Token);
                 first ??= result;
-                foreach (var item in result.Records) { ids.Add(item.Id); records.Add(item); }
+                foreach (var item in result.Records) { if (ids.TryAdd(item.Id, item)) records.Add(item); }
                 if (page >= first.TotalPages) break;
             }
             if (records.Count != first!.TotalRecords)
                 throw new UpstreamException(502, "Inventory record count mismatch.");
+            logger.LogInformation("Inventory retrieval completed: {Count} unique records", records.Count);
             return records;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
-        { throw new UpstreamException(504, "Inventory retrieval deadline exceeded."); }
+        { logger.LogWarning("Inventory dataset deadline exceeded"); throw new UpstreamException(504, "Inventory retrieval deadline exceeded."); }
     }
 
-    private async Task<InventoryPage> ReadPageAsync(int page, InventoryPage? first, HashSet<int> ids, CancellationToken ct)
+    private async Task<InventoryPage> ReadPageAsync(int page, InventoryPage? first, Dictionary<int, InventoryRecord> ids, CancellationToken ct)
     {
         for (int attempt = 1; ; attempt++)
         {
@@ -68,7 +69,11 @@ public sealed class InventoryApiClient(HttpClient http, IOptions<InventoryOption
             catch (JsonException) { failure = new UpstreamException(502, "Invalid inventory JSON."); }
             catch (HttpRequestException) { failure = new UpstreamException(503, "Inventory transport failure."); }
             catch (IOException) { failure = new UpstreamException(503, "Inventory response stream failure."); }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { failure = new UpstreamException(504, "Inventory page timed out."); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                logger.LogWarning("Inventory page {Page} attempt {Attempt} canceled; attempt timeout requested: {TimedOut}", page, attempt, timeout.IsCancellationRequested);
+                failure = new UpstreamException(504, "Inventory page timed out.");
+            }
             if (attempt >= settings.MaxAttempts) throw failure;
             logger.LogWarning("Inventory page {Page} attempt {Attempt} failed; retrying ({Status})", page, attempt, failure.Status);
             var delay = TimeSpan.FromMilliseconds(settings.RetryDelayMs * Math.Pow(2, attempt - 1) * (1 + Random.Shared.NextDouble() * .25));
@@ -79,18 +84,47 @@ public sealed class InventoryApiClient(HttpClient http, IOptions<InventoryOption
         }
     }
 
-    private bool IsValid(InventoryPage p, int page, InventoryPage? first, HashSet<int> ids)
+    private bool IsValid(InventoryPage p, int page, InventoryPage? first, Dictionary<int, InventoryRecord> ids)
     {
-        if (p.Page != page || p.PageSize != Size || p.TotalRecords < 0 || p.Records is null) return false;
+        bool Invalid(string reason)
+        {
+            logger.LogWarning("Inventory page {Page} rejected: {Reason}", page, reason);
+            return false;
+        }
+
+        if (p.Page != page || p.PageSize != Size || p.TotalRecords < 0 || p.Records is null)
+            return Invalid("Invalid page metadata or missing records");
         long expectedPages = (p.TotalRecords + (long)Size - 1) / Size;
-        if (p.TotalRecords == 0 ? p.TotalPages is not (0 or 1) : p.TotalPages != expectedPages) return false;
-        if (p.TotalPages > settings.MaxPages || page > Math.Max(1, p.TotalPages)) return false;
-        if (first is not null && (p.TotalPages != first.TotalPages || p.TotalRecords != first.TotalRecords)) return false;
+        if (p.TotalRecords == 0 ? p.TotalPages is not (0 or 1) : p.TotalPages != expectedPages)
+            return Invalid("Inconsistent total pages");
+        if (p.TotalPages > settings.MaxPages || page > Math.Max(1, p.TotalPages))
+            return Invalid("Page outside permitted range");
+        if (first is not null && (p.TotalPages != first.TotalPages || p.TotalRecords != first.TotalRecords))
+            return Invalid("Dataset metadata changed");
+
         long expectedCount = Math.Min(Size, p.TotalRecords - (long)(page - 1) * Size);
-        if (p.Records.Length != expectedCount) return false;
-        var local = new HashSet<int>();
-        return p.Records.All(r => r is not null && !string.IsNullOrWhiteSpace(r.Name) && !string.IsNullOrWhiteSpace(r.Category)
-            && r.Price >= 0 && r.Quantity >= 0 && r.LastUpdated != default && r.LastUpdated.Offset == TimeSpan.Zero
-            && !ids.Contains(r.Id) && local.Add(r.Id));
+        var local = new Dictionary<int, InventoryRecord>();
+        foreach (var r in p.Records)
+        {
+            if (r is null || string.IsNullOrWhiteSpace(r.Name) || string.IsNullOrWhiteSpace(r.Category)
+                || r.Price < 0 || r.Quantity < 0 || r.LastUpdated == default || r.LastUpdated.Offset != TimeSpan.Zero)
+                return Invalid("Invalid record properties");
+
+            if (ids.TryGetValue(r.Id, out var existing) || local.TryGetValue(r.Id, out existing))
+            {
+                // Record value equality compares all fields; timestamps have already been validated as UTC.
+                if (existing != r) return Invalid($"Conflicting duplicate ID {r.Id}");
+                continue;
+            }
+            local.Add(r.Id, r);
+        }
+        if (local.Count != expectedCount)
+            return Invalid($"Expected {expectedCount} new records, received {local.Count} from {p.Records.Length} raw records");
+
+        int duplicates = p.Records.Length - local.Count;
+        if (duplicates > 0)
+            logger.LogWarning("Inventory page {Page}: ignored {Duplicates} identical duplicate records", page, duplicates);
+        logger.LogInformation("Inventory page {Page} accepted: {Raw} raw, {Unique} new records", page, p.Records.Length, local.Count);
+        return true;
     }
 }

@@ -3,7 +3,7 @@ public interface IInventoryAggregator { InventorySummary Aggregate(IEnumerable<I
 public sealed class InventoryAggregator : IInventoryAggregator
 {
     public InventorySummary Aggregate(IEnumerable<InventoryRecord> records) => new(records
-        .Where(r => r.Quantity > 0).GroupBy(r => r.Category, StringComparer.Ordinal)
+        .Where(r => r.Quantity > 0).GroupBy(r => r.Category.Trim().ToUpperInvariant())
         .OrderBy(g => g.Key, StringComparer.Ordinal).Select(g =>
         {
             var items = g.OrderBy(r => r.Id).ToArray();
